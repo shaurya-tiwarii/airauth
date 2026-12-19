@@ -267,6 +267,17 @@ class SecureBiometricVault:
             "template_shape": list(master_shape.shape),
         }
 
+    def encrypt_bytes(self, data: bytes, aad: str) -> Tuple[bytes, bytes]:
+        """Encrypt arbitrary bytes (signing recordings) under the vault
+        master key. aad binds the ciphertext to its record, so a recording
+        cannot be transplanted onto another verification code.
+        Returns (nonce, ciphertext)."""
+        nonce = os.urandom(12)
+        return nonce, self.aesgcm.encrypt(nonce, data, aad.encode("utf-8"))
+
+    def decrypt_bytes(self, nonce: bytes, ciphertext: bytes, aad: str) -> bytes:
+        return self.aesgcm.decrypt(nonce, ciphertext, aad.encode("utf-8"))
+
     def load_fused_template(self, user_id: str) -> Dict[str, np.ndarray]:
         with self._conn() as conn:
             cursor = conn.cursor()

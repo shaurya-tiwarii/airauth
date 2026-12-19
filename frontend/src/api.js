@@ -71,6 +71,24 @@ export const Sign = {
   sign: (d) => api("POST", "/sign", d),
   mine: () => api("GET", "/sign/mine"),
   download: (code) => download(`/sign/${code}/download`, `signed-${code}.pdf`),
+  uploadRecording: (code, blob, durationMs) => {
+    const f = new FormData();
+    const ext = blob.type === "video/mp4" ? "mp4" : "webm";
+    f.append("file", blob, `signing.${ext}`);
+    f.append("duration_ms", String(Math.round(durationMs || 0)));
+    return apiForm(`/sign/${code}/recording`, f);
+  },
+  markRecordingUnavailable: (code, reason) =>
+    api("POST", `/sign/${code}/recording/unavailable`, { reason: reason || "" }),
+  // Playback needs the auth header, so fetch as a blob and open that.
+  watchRecording: async (code) => {
+    const res = await fetch(`${API}/sign/${code}/recording`, { headers: headers() });
+    if (!res.ok) throw new Error("Recording unavailable");
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    window.open(url, "_blank", "noopener");
+    setTimeout(() => URL.revokeObjectURL(url), 60_000);
+  },
 };
 
 export const Biz = {

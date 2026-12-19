@@ -12,3 +12,8 @@ dist/
 *.sqlite
 *.sqlite3
 storage/
+# Signing recordings must never be committed (encrypted in the DB at rest)
+recordings/
+*.webm
+*.mp4
+!frontend/public/*.mp4

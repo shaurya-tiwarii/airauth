@@ -89,3 +89,6 @@
 .draw-hint{pointer-events:none}
 .pill-ghost{background:rgba(255,255,255,.7);border:1px solid #cfd9df;color:#14243a;border-radius:999px;padding:14px 30px;font-size:15px;font-weight:700;cursor:pointer}
 
+.rec-indicator{position:absolute;top:14px;left:14px;display:flex;align-items:center;gap:7px;background:rgba(0,0,0,.55);color:#fff;font-size:11px;font-weight:800;letter-spacing:.08em;padding:6px 10px;border-radius:999px}
+.rec-dot{width:9px;height:9px;border-radius:50%;background:#e5484d;animation:rec-pulse 1.2s ease-in-out infinite}
+@keyframes rec-pulse{0%,100%{opacity:1}50%{opacity:.25}}

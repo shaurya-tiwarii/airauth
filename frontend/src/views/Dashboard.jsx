@@ -58,7 +58,14 @@ function SigTable({ sigs }) {
             <td>{s.filename}</td>
             <td>{s.signer_name}{s.business_name ? <><br /><small>{s.business_name}</small></> : null}</td>
             <td><small>{new Date(s.created_at).toLocaleString()}</small></td>
-            <td><button className="link" onClick={() => Sign.download(s.code)}>Signed PDF</button></td>
+            <td>
+              <button className="link" onClick={() => Sign.download(s.code)}>Signed PDF</button>
+              {s.recording_status === "recorded" && (
+                <><br /><button className="link" onClick={() => Sign.watchRecording(s.code).catch(() => {})}>Watch signing video</button></>
+              )}
+              {s.recording_status === "expired" && <><br /><small>Video expired (retention)</small></>}
+              {s.recording_status === "unavailable" && <><br /><small>No signing video</small></>}
+            </td>
           </tr>
         ))}
       </tbody>

@@ -102,6 +102,27 @@ def init_db():
             except Exception as e:
                 if "duplicate column" not in str(e).lower():
                     raise
+        # Signing recordings: webcam video captured during the signing
+        # verification draw. Ciphertext only; the SHA-256 of the plaintext
+        # is bound to the verification code so the public portal can prove
+        # a recording exists and matches, without ever serving the video.
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS signing_recordings (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                code TEXT UNIQUE NOT NULL,
+                signer_user_id INTEGER NOT NULL,
+                business_id INTEGER,
+                status TEXT NOT NULL DEFAULT 'recorded',
+                content_type TEXT,
+                size_bytes INTEGER,
+                duration_ms INTEGER,
+                sha256 TEXT,
+                nonce BLOB,
+                ciphertext BLOB,
+                created_at TEXT NOT NULL,
+                expires_at TEXT
+            )
+        """)
         c.execute("""
             CREATE TABLE IF NOT EXISTS audit_log (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -350,6 +371,9 @@ def delete_document(did: int) -> dict:
     with get_conn() as conn:
         codes = [r["code"] for r in conn.execute(
             "SELECT code FROM signatures WHERE document_id = ?", (did,))]
+        # Recordings die with the document: no orphaned video of a signer.
+        for code in codes:
+            conn.execute("DELETE FROM signing_recordings WHERE code = ?", (code,))
         conn.execute("DELETE FROM signatures WHERE document_id = ?", (did,))
         conn.execute("DELETE FROM documents WHERE id = ?", (did,))
         conn.commit()
@@ -443,6 +467,11 @@ def list_signatures_for(user: dict) -> list:
             d["signer_name"] = signer["name"] if signer else "?"
             d["signer_email"] = signer["email"] if signer else "?"
             d["business_name"] = biz["name"] if biz else None
+            rec = row_to_dict(conn.execute(
+                "SELECT status, sha256 FROM signing_recordings WHERE code = ?",
+                (d["code"],)).fetchone())
+            d["recording_status"] = rec["status"] if rec else None
+            d["recording_sha256"] = rec["sha256"] if rec else None
             out.append(d)
         return out
 
@@ -455,3 +484,80 @@ def count_signatures() -> int:
 def count_documents() -> int:
     with get_conn() as conn:
         return conn.execute("SELECT COUNT(*) n FROM documents").fetchone()["n"]
+
+
+# ---- signing recordings ----------------------------------------------------
+
+def create_recording(code: str, signer_id: int, business_id,
+                     content_type: str, size_bytes: int, duration_ms: int,
+                     sha256: str, nonce: bytes, ciphertext: bytes,
+                     expires_at: str = None) -> dict:
+    """Store one encrypted signing recording, bound to a verification code.
+    One recording per code; a second insert raises on the UNIQUE code."""
+    with get_conn() as conn:
+        cur = conn.execute(
+            """INSERT INTO signing_recordings
+               (code, signer_user_id, business_id, status, content_type,
+                size_bytes, duration_ms, sha256, nonce, ciphertext,
+                created_at, expires_at)
+               VALUES (?, ?, ?, 'recorded', ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (code, signer_id, business_id, content_type, size_bytes,
+             duration_ms, sha256, nonce, ciphertext, utcnow(), expires_at),
+        )
+        rid = cur.lastrowid
+        conn.commit()
+        return get_recording_meta(code) if rid else None
+
+
+def mark_recording_unavailable(code: str, signer_id: int, business_id) -> dict:
+    """Record that signing happened without a usable recording (no camera,
+    MediaRecorder unsupported, signer opted out). The portal then shows
+    'unavailable' instead of silence, which keeps the audit trail honest."""
+    with get_conn() as conn:
+        conn.execute(
+            """INSERT INTO signing_recordings
+               (code, signer_user_id, business_id, status, created_at)
+               VALUES (?, ?, ?, 'unavailable', ?)
+               ON CONFLICT(code) DO NOTHING""",
+            (code, signer_id, business_id, utcnow()),
+        )
+        conn.commit()
+    return get_recording_meta(code)
+
+
+def get_recording_meta(code: str) -> dict:
+    """Recording metadata without the ciphertext. Safe for API responses."""
+    with get_conn() as conn:
+        return row_to_dict(conn.execute(
+            "SELECT id, code, signer_user_id, business_id, status,"
+            " content_type, size_bytes, duration_ms, sha256, created_at,"
+            " expires_at FROM signing_recordings WHERE code = ?",
+            (code.strip().upper(),)).fetchone())
+
+
+def load_recording_ciphertext(code: str):
+    """(nonce, ciphertext) for an authorized playback request, else None."""
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT nonce, ciphertext FROM signing_recordings"
+            " WHERE code = ? AND status = 'recorded'",
+            (code.strip().upper(),)).fetchone()
+    if not row or not row["ciphertext"]:
+        return None
+    return bytes(row["nonce"]), bytes(row["ciphertext"])
+
+
+def purge_expired_recordings(now_iso: str = None) -> int:
+    """Retention sweep: past expires_at, the video bytes are destroyed and
+    only the metadata row (status 'expired', hash kept) remains, so the
+    portal can still state a recording existed and what it hashed to.
+    Called lazily from recording and verification endpoints."""
+    now_iso = now_iso or utcnow()
+    with get_conn() as conn:
+        cur = conn.execute(
+            "UPDATE signing_recordings SET status = 'expired',"
+            " nonce = NULL, ciphertext = NULL"
+            " WHERE status = 'recorded' AND expires_at IS NOT NULL"
+            " AND expires_at < ?", (now_iso,))
+        conn.commit()
+        return cur.rowcount

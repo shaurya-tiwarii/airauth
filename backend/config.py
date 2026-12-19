@@ -23,3 +23,15 @@ THRESHOLD: float = 16.5
 MIN_POINTS: int = 8             # hard floor for feature extraction
 MIN_KINEMATICS: int = 6        # hard floor for behavioral profile
 UI_MIN_POINTS: int = 12         # frontend "long enough" gate before capture
+
+# --- Signing recordings ---------------------------------------------------
+# Video captured in the browser during the signing verification draw.
+# Stored AES-256-GCM encrypted (same master key as the template vault),
+# SHA-256 bound to the verification code. Retention 0 keeps recordings
+# until the document is deleted.
+import os as _os
+RECORDING_MAX_BYTES: int = 25 * 1024 * 1024
+RECORDING_MAX_DURATION_MS: int = 120_000
+RECORDING_RETENTION_DAYS: int = int(
+    _os.environ.get("AIRAUTH_RECORDING_RETENTION_DAYS", "90"))
+RECORDING_CONTENT_TYPES = ("video/webm", "video/mp4")

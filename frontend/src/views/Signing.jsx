@@ -1,5 +1,6 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useAirDraw } from "../useAirDraw";
+import { useSigningRecorder } from "../useSigningRecorder";
 import { Sign } from "../api";
 
 /**
@@ -101,9 +102,24 @@ export default function Signing({ doc, go, refresh, auth }) {
   const [error, setError] = useState("");
   const [stroke, setStroke] = useState(null);
   const [done, setDone] = useState(null);
+  const [recordConsent, setRecordConsent] = useState(true);
+  const [recordingNote, setRecordingNote] = useState("");
   const enrolled = !!auth?.user?.airsig_enrolled;
 
   const draw = useAirDraw((s) => setStroke(s));
+  const recorder = useSigningRecorder();
+
+  // Record the ceremony while the camera is on and consent is given.
+  // The capture is uploaded only after a successful sign; a failed
+  // attempt discards it and recording restarts for the retry.
+  useEffect(() => {
+    if (mode === "air" && draw.cameraOn && recordConsent && !done) {
+      recorder.start(draw.videoRef.current, draw.canvasRef.current);
+    } else if (recorder.recording) {
+      recorder.discard();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode, draw.cameraOn, recordConsent, done]);
 
   const sign = async () => {
     if (!stroke) return;
@@ -116,9 +132,34 @@ export default function Signing({ doc, go, refresh, auth }) {
         include_visible_signature: includeVisible,
         method: mode,
       });
+      // Attach the ceremony recording to the issued verification code.
+      // Recording problems never undo a completed signature.
+      const capture = mode === "air" ? await recorder.stop() : null;
+      if (capture) {
+        try {
+          await Sign.uploadRecording(res.code, capture.blob, capture.durationMs);
+          setRecordingNote("Signing video recorded and sealed to this code.");
+        } catch {
+          setRecordingNote("Signed. The signing video could not be uploaded.");
+          Sign.markRecordingUnavailable(res.code, "upload failed").catch(() => {});
+        }
+      } else {
+        const reason = mode === "draw" ? "draw mode"
+          : !recordConsent ? "signer opted out"
+          : "recording unavailable in this browser";
+        setRecordingNote(mode === "draw"
+          ? "No signing video: draw mode has no camera."
+          : "No signing video was captured for this signing.");
+        Sign.markRecordingUnavailable(res.code, reason).catch(() => {});
+      }
       setDone(res);
       refresh();
     } catch (err) {
+      // Failed verification: throw the capture away, record the retry fresh.
+      await recorder.discard();
+      if (mode === "air" && draw.cameraOn && recordConsent) {
+        recorder.start(draw.videoRef.current, draw.canvasRef.current);
+      }
       setError(err.message);
       setStroke(null);
     } finally { setBusy(false); }
@@ -139,6 +180,7 @@ export default function Signing({ doc, go, refresh, auth }) {
         <h2>{doc.filename} is signed.</h2>
         <p>Verification code <b className="mono">{done.code}</b> is stamped on every page.
           {done.method === "draw" && " Signed with the draw fallback (account-verified)."}</p>
+        {recordingNote && <p className="muted">{recordingNote}</p>}
         <div className="result-actions">
           <button className="dark-auth-button" onClick={() => Sign.download(done.code)}>Download signed PDF</button>
           <button className="light-auth-button" onClick={() => go("dashboard")}>Back to dashboard</button>
@@ -187,6 +229,11 @@ export default function Signing({ doc, go, refresh, auth }) {
                 <video ref={draw.videoRef} muted playsInline />
                 <canvas ref={draw.canvasRef} width="1280" height="720" />
                 {!draw.cameraOn && <div className="camera-empty"><b>◉</b><span>Enable your camera to begin.</span></div>}
+                {recorder.recording && (
+                  <div className="rec-indicator">
+                    <span className="rec-dot" /> REC {Math.floor(recorder.elapsed / 60)}:{String(recorder.elapsed % 60).padStart(2, "0")}
+                  </div>
+                )}
                 <div className="camera-guide">Pinch thumb + index to draw, release to capture</div>
               </div>
               <div className="camera-actions">
@@ -221,6 +268,19 @@ export default function Signing({ doc, go, refresh, auth }) {
               onChange={(e) => setIncludeVisible(e.target.checked)} />
             <span>Show my drawn signature visibly on the document <small>(optional)</small></span>
           </label>
+          <label className="check">
+            <input type="checkbox" checked={recordConsent}
+              onChange={(e) => setRecordConsent(e.target.checked)} />
+            <span>Record video of me signing <small>(consent)</small></span>
+          </label>
+          <p className="muted small">
+            With consent on, your camera records while you air-sign, including
+            the signature trail. The video is encrypted, sealed to the
+            verification code, and visible only to you, your employer admin
+            and the platform admin. The public verification page shows only
+            that a recording exists and its fingerprint.
+            {!recorder.supported && " This browser cannot record video, so signing will proceed without one."}
+          </p>
           <p className="muted small">
             The "Verified by AirAuth" seal and your unique verification code are
             always stamped, on every page. Anyone can check the code on the

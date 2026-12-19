@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 from typing import List, Tuple
 
-from fastapi import FastAPI, HTTPException, UploadFile, File, Depends, Request
+from fastapi import FastAPI, Form, HTTPException, UploadFile, File, Depends, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, EmailStr
@@ -458,7 +458,132 @@ def download_signed(code: str, user: dict = Depends(authmod.get_current_user)):
 
 @app.get("/api/v1/sign/mine")
 def my_signatures(user: dict = Depends(authmod.get_current_user)):
+    signstore.purge_expired_recordings()
     return signstore.list_signatures_for(user)
+
+
+# ---------------------------------------------------------------- signing recordings
+# Webcam video captured during the signing verification draw. Encrypted at
+# rest under the vault master key, SHA-256 bound to the verification code.
+# The public portal sees existence and hash only; playback is restricted to
+# the signer, their employer admin, and the platform admin.
+
+def _can_access_recording(user: dict, sig: dict) -> bool:
+    if user["role"] == "platform_admin":
+        return True
+    if sig["signer_user_id"] == user["id"]:
+        return True
+    if user["role"] == "employer_admin" and user["business_id"] \
+            and sig["business_id"] == user["business_id"]:
+        return True
+    return False
+
+def _looks_like_video(data: bytes, content_type: str) -> bool:
+    # Magic-byte check so a renamed non-video cannot ride the upload route.
+    if content_type == "video/webm":
+        return data[:4] == b"\x1a\x45\xdf\xa3"  # EBML header
+    if content_type == "video/mp4":
+        return len(data) > 8 and data[4:8] == b"ftyp"
+    return False
+
+@app.post("/api/v1/sign/{code}/recording")
+async def upload_recording(code: str, file: UploadFile = File(...),
+                           duration_ms: int = Form(0),
+                           user: dict = Depends(authmod.get_current_user)):
+    """Attach the signing recording. Signer only, one per code, uploaded
+    right after a successful sign using the issued verification code."""
+    sig = signstore.get_signature_by_code(code)
+    if not sig:
+        raise HTTPException(status_code=404, detail="Unknown verification code.")
+    if sig["signer_user_id"] != user["id"]:
+        raise HTTPException(status_code=403,
+                            detail="Only the signer can attach the recording.")
+    content_type = (file.content_type or "").split(";")[0].strip().lower()
+    if content_type not in config.RECORDING_CONTENT_TYPES:
+        raise HTTPException(status_code=400,
+                            detail="Recording must be video/webm or video/mp4.")
+    if duration_ms < 0 or duration_ms > config.RECORDING_MAX_DURATION_MS:
+        raise HTTPException(status_code=400,
+                            detail="Recording duration exceeds the limit.")
+    data = await file.read()
+    if not data:
+        raise HTTPException(status_code=400, detail="Recording is empty.")
+    if len(data) > config.RECORDING_MAX_BYTES:
+        raise HTTPException(status_code=400, detail="Recording too large (25MB max).")
+    if not _looks_like_video(data, content_type):
+        raise HTTPException(status_code=400,
+                            detail="File content does not match its video type.")
+    if signstore.get_recording_meta(sig["code"]):
+        raise HTTPException(status_code=409,
+                            detail="A recording is already attached to this code.")
+    digest = _sha256(data)
+    nonce, ciphertext = vault.encrypt_bytes(data, f"recording:{sig['code']}")
+    expires_at = None
+    if config.RECORDING_RETENTION_DAYS > 0:
+        from datetime import datetime, timedelta, timezone
+        expires_at = (datetime.now(timezone.utc)
+                      + timedelta(days=config.RECORDING_RETENTION_DAYS)).isoformat()
+    meta = signstore.create_recording(
+        sig["code"], user["id"], sig["business_id"], content_type,
+        len(data), duration_ms, digest, nonce, ciphertext,
+        expires_at=expires_at)
+    _audit(user["id"], "recording.upload",
+           f"code={sig['code']} bytes={len(data)} sha256={digest[:16]}")
+    return {"status": "recorded", "code": sig["code"], "sha256": digest,
+            "size_bytes": len(data), "expires_at": meta["expires_at"]}
+
+class RecordingUnavailableIn(BaseModel):
+    reason: str = ""
+
+@app.post("/api/v1/sign/{code}/recording/unavailable")
+def recording_unavailable(code: str, payload: RecordingUnavailableIn,
+                          user: dict = Depends(authmod.get_current_user)):
+    """Signer marks that no recording exists for this signing (draw mode,
+    no MediaRecorder support, or opted out). Keeps the audit trail explicit."""
+    sig = signstore.get_signature_by_code(code)
+    if not sig:
+        raise HTTPException(status_code=404, detail="Unknown verification code.")
+    if sig["signer_user_id"] != user["id"]:
+        raise HTTPException(status_code=403,
+                            detail="Only the signer can mark the recording.")
+    meta = signstore.mark_recording_unavailable(sig["code"], user["id"],
+                                                sig["business_id"])
+    _audit(user["id"], "recording.unavailable",
+           f"code={sig['code']} reason={payload.reason[:80]}")
+    return {"status": meta["status"], "code": sig["code"]}
+
+@app.get("/api/v1/sign/{code}/recording")
+def download_recording(code: str, user: dict = Depends(authmod.get_current_user)):
+    """Play back the signing recording. Signer, their employer admin, and
+    the platform admin only. Never public."""
+    sig = signstore.get_signature_by_code(code)
+    if not sig:
+        raise HTTPException(status_code=404, detail="Unknown verification code.")
+    if not _can_access_recording(user, sig):
+        raise HTTPException(status_code=403, detail="Not your recording.")
+    signstore.purge_expired_recordings()
+    meta = signstore.get_recording_meta(sig["code"])
+    if not meta or meta["status"] != "recorded":
+        raise HTTPException(status_code=404,
+                            detail="No recording available for this code.")
+    blob = signstore.load_recording_ciphertext(sig["code"])
+    if not blob:
+        raise HTTPException(status_code=404, detail="Recording file missing.")
+    nonce, ciphertext = blob
+    try:
+        data = vault.decrypt_bytes(nonce, ciphertext, f"recording:{sig['code']}")
+    except Exception:
+        raise HTTPException(status_code=500,
+                            detail="Recording could not be decrypted.")
+    if _sha256(data) != meta["sha256"]:
+        raise HTTPException(status_code=500,
+                            detail="Recording failed its integrity check.")
+    _audit(user["id"], "recording.view", f"code={sig['code']}")
+    ext = "mp4" if meta["content_type"] == "video/mp4" else "webm"
+    return Response(content=data, media_type=meta["content_type"],
+                    headers={"Content-Disposition":
+                             f'inline; filename="signing-{sig["code"]}.{ext}"',
+                             "Cache-Control": "no-store"})
 
 
 # ---------------------------------------------------------------- public verification
@@ -471,6 +596,16 @@ def verify_code(code: str):
     signer = signstore.get_user(sig["signer_user_id"])
     biz = signstore.get_business(sig["business_id"]) if sig["business_id"] else None
     doc = signstore.get_document(sig["document_id"])
+    # Recording existence and hash are public audit facts; the video itself
+    # is never served here.
+    signstore.purge_expired_recordings()
+    rec = signstore.get_recording_meta(sig["code"])
+    recording = {
+        "present": bool(rec and rec["status"] == "recorded"),
+        "status": rec["status"] if rec else None,
+        "sha256": rec["sha256"] if rec else None,
+        "recorded_at": rec["created_at"] if rec else None,
+    }
     return {
         "code": sig["code"],
         "verified": True,
@@ -481,6 +616,7 @@ def verify_code(code: str):
         "doc_sha256": sig["doc_sha256"],
         "stamped_sha256": sig["stamped_sha256"],
         "method": sig.get("method") or "air",
+        "recording": recording,
     }
 
 @app.post("/api/v1/verify/{code}/check")

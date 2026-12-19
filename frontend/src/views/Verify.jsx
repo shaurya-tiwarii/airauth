@@ -61,6 +61,13 @@ export default function VerifyPortal() {
                 <tr><td>Document</td><td>{result.filename}</td></tr>
                 <tr><td>Signed at</td><td>{new Date(result.signed_at).toLocaleString()}</td></tr>
                 <tr><td>Document fingerprint</td><td className="mono">{result.doc_sha256.slice(0, 24)}...</td></tr>
+                <tr><td>Signing video</td><td>{result.recording?.present
+                  ? <>Recorded and sealed to this code. Fingerprint <span className="mono">{result.recording.sha256.slice(0, 24)}...</span></>
+                  : result.recording?.status === "expired"
+                    ? "Was recorded; deleted after the retention period. Its fingerprint remains on record."
+                    : result.recording?.status === "unavailable"
+                      ? "No video was captured for this signing."
+                      : "No recording on record."}</td></tr>
               </tbody>
             </table>
             <div className="integrity">
